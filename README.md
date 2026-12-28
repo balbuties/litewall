@@ -42,7 +42,6 @@ Requires Rust (https://rustup.rs).
 ```
 cargo build --release
 ```
-
 The exe is at `target/release/litewall.exe`. The icon is pre-compiled in `litewall_res.o`
 (regenerate with `windres litewall.rc -O coff -o litewall_res.o`).
 
