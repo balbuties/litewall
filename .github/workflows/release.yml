@@ -1,0 +1,65 @@
+name: Build
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo build --release --locked
+
+      - name: Pack
+        shell: pwsh
+        run: |
+          $version = (Select-String -Path Cargo.toml -Pattern '^version = "(.+)"').Matches[0].Groups[1].Value
+          if ("${{ github.ref_type }}" -eq "tag" -and "${{ github.ref_name }}" -ne "v$version") { throw "The tag is not version $version" }
+          New-Item -ItemType Directory dist/LiteWall/wallpapers | Out-Null
+          Copy-Item target/release/litewall.exe dist/LiteWall/LiteWall.exe
+          Copy-Item README.md, LICENSE dist/LiteWall
+          Compress-Archive dist/LiteWall "dist/LiteWall-$version-windows-x64.zip"
+          Copy-Item target/release/litewall.exe "dist/LiteWall-$version-windows-x64.exe"
+
+      # As a new person would: unpack it somewhere and start it.
+      - name: Start it once
+        shell: pwsh
+        run: |
+          Expand-Archive (Get-Item dist/*.zip) "$env:RUNNER_TEMP/try"
+          $program = Start-Process "$env:RUNNER_TEMP/try/LiteWall/LiteWall.exe" -PassThru
+          Start-Sleep 8
+          if ($program.HasExited) { throw "It ended by itself: $($program.ExitCode)" }
+          Stop-Process $program
+          Remove-Item dist/LiteWall -Recurse
+
+      - name: Checksums
+        shell: bash
+        run: cd dist && sha256sum LiteWall-* > SHA256SUMS.txt && cat SHA256SUMS.txt
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: files
+          path: dist/*
+          if-no-files-found: error
+
+  publish:
+    if: github.ref_type == 'tag'
+    needs: windows
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: files
+          path: dist
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" dist/* --title "LiteWall ${GITHUB_REF_NAME#v}" --notes-file release-notes.md --verify-tag
