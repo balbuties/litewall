@@ -13,6 +13,12 @@ Plays a video behind your desktop icons using Windows' built-in Media Foundation
 - Still images (JPG/PNG/BMP) set the normal Windows wallpaper
 - Portable: settings saved in `litewall.cfg` next to the exe
 
+## New in 0.2
+- Memory no longer grows with every wallpaper change: the player is reused instead of rebuilt
+- The video comes back by itself after a desktop switch, a new Windows wallpaper or an Explorer restart
+- Another taskbar starting (such as Smooth) no longer restarts the video
+- A double click on the tray icon opens one menu; starting LiteWall twice opens its menu
+
 ## Usage
 1. Run `litewall.exe`. An icon appears in the tray (near the clock, maybe under `^`).
 2. Put videos in the `wallpapers` folder next to the exe.

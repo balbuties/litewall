@@ -11,13 +11,17 @@ use windows::core::*;
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Direct3D::*;
 use windows::Win32::Graphics::Direct3D11::*;
+use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
 use windows::Win32::Graphics::Dxgi::Common::*;
+use windows::Win32::Graphics::Dxgi::IDXGIDevice3;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::Media::MediaFoundation::*;
 use windows::Win32::System::Com::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Registry::*;
+use windows::Win32::System::SystemInformation::GetTickCount64;
 use windows::Win32::System::Threading::CreateMutexW;
+use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
 use windows::Win32::UI::Controls::Dialogs::*;
 use windows::Win32::UI::HiDpi::*;
 use windows::Win32::UI::Shell::*;
@@ -25,7 +29,13 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 
 const WM_TRAY: u32 = WM_APP + 1;
 const WM_MFEVENT: u32 = WM_APP + 2;
+/// Posted to ourselves: look whether the video is still where it belongs.
+const WM_CHECK: u32 = WM_APP + 3;
+/// Posted to ourselves (or by a second LiteWall.exe): open the menu.
+const WM_SHOWMENU: u32 = WM_APP + 4;
 const TIMER_FS: usize = 1;
+/// Never rebuild the player more often than this (milliseconds).
+const REBUILD_GAP: u64 = 2000;
 
 const ID_PICK: usize = 1;
 const ID_OPENDIR: usize = 2;
@@ -42,21 +52,38 @@ struct App {
     ctrl: HWND,
     video: HWND,
     engine: Option<IMFMediaEngine>,
-    _dxgi: Option<IMFDXGIDeviceManager>,
+    /// Kept between wallpapers, so a change does not build a new graphics device.
+    gpu: Option<Gpu>,
     current: Option<PathBuf>,
     user_paused: bool,
     auto_paused: bool,
     compat: bool,
     files: Vec<PathBuf>,
     taskbar_msg: u32,
-    error_shown: bool,
+    /// A video should be on the desktop (false for pictures and unplayable files).
+    wanted: bool,
+    /// The current video already got its second chance.
+    retried: bool,
+    /// Counts players, so late events of an old one can be told apart.
+    gen: u32,
+    built_at: u64,
+    /// The player is being built or torn down right now.
+    busy: bool,
+    menu_open: bool,
+}
+
+#[derive(Clone)]
+struct Gpu {
+    device: ID3D11Device,
+    manager: IMFDXGIDeviceManager,
 }
 
 thread_local! {
     static APP: RefCell<App> = RefCell::new(App {
-        ctrl: HWND::default(), video: HWND::default(), engine: None, _dxgi: None,
+        ctrl: HWND::default(), video: HWND::default(), engine: None, gpu: None,
         current: None, user_paused: false, auto_paused: false, compat: true,
-        files: vec![], taskbar_msg: 0, error_shown: false,
+        files: vec![], taskbar_msg: 0,
+        wanted: false, retried: false, gen: 0, built_at: 0, busy: false, menu_open: false,
     });
 }
 
@@ -110,55 +137,85 @@ fn save_cfg() {
 #[implement(IMFMediaEngineNotify)]
 struct Notify {
     hwnd: isize,
+    gen: u32,
 }
 impl IMFMediaEngineNotify_Impl for Notify_Impl {
     fn EventNotify(&self, event: u32, _param1: usize, param2: u32) -> Result<()> {
         unsafe {
-            let _ = PostMessageW(HWND(self.hwnd as _), WM_MFEVENT, WPARAM(event as usize), LPARAM(param2 as isize));
+            let _ = PostMessageW(HWND(self.hwnd as _), WM_MFEVENT, WPARAM(event as usize | (self.gen as usize) << 32), LPARAM(param2 as isize));
         }
         Ok(())
     }
 }
 
-unsafe fn make_engine(video: HWND, ctrl: HWND, use_dxgi: bool) -> Result<(IMFMediaEngine, Option<IMFDXGIDeviceManager>)> {
+unsafe fn make_gpu() -> Result<Gpu> {
+    let mut device: Option<ID3D11Device> = None;
+    D3D11CreateDevice(
+        None,
+        D3D_DRIVER_TYPE_HARDWARE,
+        HMODULE::default(),
+        D3D11_CREATE_DEVICE_VIDEO_SUPPORT | D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+        None,
+        D3D11_SDK_VERSION,
+        Some(&mut device),
+        None,
+        None,
+    )?;
+    let device = device.ok_or(Error::from(E_FAIL))?;
+    if let Ok(mt) = device.cast::<ID3D11Multithread>() {
+        let _ = mt.SetMultithreadProtected(true);
+    }
+    let mut token = 0u32;
+    let mut manager: Option<IMFDXGIDeviceManager> = None;
+    MFCreateDXGIDeviceManager(&mut token, &mut manager)?;
+    let manager = manager.ok_or(Error::from(E_FAIL))?;
+    manager.ResetDevice(&device, token)?;
+    Ok(Gpu { device, manager })
+}
+
+/// The graphics device from last time, or a new one if there is none or it was lost.
+unsafe fn gpu() -> Option<Gpu> {
+    if let Some(g) = with(|a| a.gpu.clone()) {
+        if g.device.GetDeviceRemovedReason().is_ok() {
+            return Some(g);
+        }
+    }
+    let new = make_gpu().ok();
+    let old = with(|a| std::mem::replace(&mut a.gpu, new.clone()));
+    drop(old);
+    new
+}
+
+/// Give the memory of finished videos back to the graphics driver now, not some time later.
+unsafe fn trim_gpu() {
+    if let Some(g) = with(|a| a.gpu.clone()) {
+        if let Ok(ctx) = g.device.GetImmediateContext() {
+            ctx.ClearState();
+            ctx.Flush();
+        }
+        if let Ok(d) = g.device.cast::<IDXGIDevice3>() {
+            d.Trim();
+        }
+    }
+}
+
+unsafe fn make_engine(video: HWND, ctrl: HWND, gpu: Option<&Gpu>) -> Result<IMFMediaEngine> {
     let mut attrs: Option<IMFAttributes> = None;
     MFCreateAttributes(&mut attrs, 4)?;
-    let attrs = attrs.unwrap();
-    let notify: IMFMediaEngineNotify = Notify { hwnd: ctrl.0 as isize }.into();
+    let attrs = attrs.ok_or(Error::from(E_FAIL))?;
+    let gen = with(|a| {
+        a.gen = a.gen.wrapping_add(1);
+        a.gen
+    });
+    let notify: IMFMediaEngineNotify = Notify { hwnd: ctrl.0 as isize, gen }.into();
     attrs.SetUnknown(&MF_MEDIA_ENGINE_CALLBACK, &notify)?;
     attrs.SetUINT64(&MF_MEDIA_ENGINE_PLAYBACK_HWND, video.0 as u64)?;
     attrs.SetUINT32(&MF_MEDIA_ENGINE_VIDEO_OUTPUT_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM.0 as u32)?;
-
-    let mut mgr_out = None;
-    if use_dxgi {
-        let mut device: Option<ID3D11Device> = None;
-        D3D11CreateDevice(
-            None,
-            D3D_DRIVER_TYPE_HARDWARE,
-            HMODULE::default(),
-            D3D11_CREATE_DEVICE_VIDEO_SUPPORT | D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-            None,
-            D3D11_SDK_VERSION,
-            Some(&mut device),
-            None,
-            None,
-        )?;
-        let device = device.unwrap();
-        if let Ok(mt) = device.cast::<ID3D11Multithread>() {
-            let _ = mt.SetMultithreadProtected(true);
-        }
-        let mut token = 0u32;
-        let mut mgr: Option<IMFDXGIDeviceManager> = None;
-        MFCreateDXGIDeviceManager(&mut token, &mut mgr)?;
-        let mgr = mgr.unwrap();
-        mgr.ResetDevice(&device, token)?;
-        attrs.SetUnknown(&MF_MEDIA_ENGINE_DXGI_MANAGER, &mgr)?;
-        mgr_out = Some(mgr);
+    if let Some(g) = gpu {
+        attrs.SetUnknown(&MF_MEDIA_ENGINE_DXGI_MANAGER, &g.manager)?;
     }
-
     let factory: IMFMediaEngineClassFactory = CoCreateInstance(&CLSID_MFMediaEngineClassFactory, None, CLSCTX_INPROC_SERVER)?;
-    let engine = factory.CreateInstance(MF_MEDIA_ENGINE_FORCEMUTE.0 as u32, &attrs)?;
-    Ok((engine, mgr_out))
+    factory.CreateInstance(MF_MEDIA_ENGINE_FORCEMUTE.0 as u32, &attrs)
 }
 
 // ---------- desktop attach ----------
@@ -179,11 +236,14 @@ unsafe extern "system" fn enum_find(hwnd: HWND, lp: LPARAM) -> BOOL {
     TRUE
 }
 
-unsafe fn find_desktop() -> Option<Desk> {
+/// `prepare` asks Explorer to make the layer behind the icons; without it we only look.
+unsafe fn find_desktop(prepare: bool) -> Option<Desk> {
     let progman = FindWindowW(w!("Progman"), None).ok()?;
-    let mut res = 0usize;
-    let _ = SendMessageTimeoutW(progman, 0x052C, WPARAM(0xD), LPARAM(1), SMTO_NORMAL, 1000, Some(&mut res));
-    let _ = SendMessageTimeoutW(progman, 0x052C, WPARAM(0), LPARAM(0), SMTO_NORMAL, 1000, Some(&mut res));
+    if prepare {
+        let mut res = 0usize;
+        let _ = SendMessageTimeoutW(progman, 0x052C, WPARAM(0xD), LPARAM(1), SMTO_ABORTIFHUNG, 1000, Some(&mut res));
+        let _ = SendMessageTimeoutW(progman, 0x052C, WPARAM(0), LPARAM(0), SMTO_ABORTIFHUNG, 1000, Some(&mut res));
+    }
 
     // Windows 11 24H2+: icons (DefView) stay inside Progman, WorkerW is a child of Progman.
     if let Ok(dv) = FindWindowExW(progman, None, w!("SHELLDLL_DefView"), None) {
@@ -260,34 +320,42 @@ unsafe fn create_video_window() -> HWND {
 }
 
 unsafe fn attach(video: HWND) -> bool {
-    let Some(desk) = find_desktop() else { return false };
+    let Some(desk) = find_desktop(true) else { return false };
     let compat = with(|a| a.compat);
-    let _ = SetParent(video, desk.parent);
+    if SetParent(video, desk.parent).is_err() {
+        return false;
+    }
     SetWindowLongPtrW(video, GWL_STYLE, (WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS).0 as isize);
+    if desk.raised.is_some() && compat {
+        let ex = GetWindowLongPtrW(video, GWL_EXSTYLE) | WS_EX_LAYERED.0 as isize;
+        SetWindowLongPtrW(video, GWL_EXSTYLE, ex);
+        let _ = SetLayeredWindowAttributes(video, COLORREF(0), 255, LWA_ALPHA);
+    }
+    restack(video, &desk);
+    let _ = ShowWindow(video, SW_SHOWNA);
+    true
+}
+
+/// Windows 11 24H2+: the video goes right below the icons, and the WorkerW below the video.
+unsafe fn restack(video: HWND, desk: &Desk) {
     if let Some((defview, workerw)) = desk.raised {
-        if compat {
-            let ex = GetWindowLongPtrW(video, GWL_EXSTYLE) | WS_EX_LAYERED.0 as isize;
-            SetWindowLongPtrW(video, GWL_EXSTYLE, ex);
-            let _ = SetLayeredWindowAttributes(video, COLORREF(0), 255, LWA_ALPHA);
-        }
-        // Put the video right below the icons, and the WorkerW below the video.
         let _ = SetWindowPos(video, defview, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
         if !workerw.is_invalid() {
             let _ = SetWindowPos(workerw, video, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
         }
     }
-    let _ = ShowWindow(video, SW_SHOWNA);
-    true
 }
 
 // ---------- playback ----------
 unsafe fn stop_video() {
     let (engine, video) = with(|a| (a.engine.take(), std::mem::take(&mut a.video)));
-    with(|a| a._dxgi = None);
     if let Some(e) = engine {
+        let _ = e.Pause();
         let _ = e.Shutdown();
+        drop(e);
+        trim_gpu();
     }
-    if !video.is_invalid() {
+    if !video.is_invalid() && IsWindow(video).as_bool() {
         let _ = DestroyWindow(video);
     }
 }
@@ -298,6 +366,7 @@ unsafe fn refresh_wallpaper() {
     let _ = SystemParametersInfoW(SPI_SETDESKWALLPAPER, 0, Some(buf.as_mut_ptr() as _), SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0));
 }
 
+/// The user picked a wallpaper.
 unsafe fn play(path: PathBuf) {
     let ext = ext_of(&path);
     let ctrl = with(|a| a.ctrl);
@@ -305,44 +374,129 @@ unsafe fn play(path: PathBuf) {
         msg(ctrl, "GIF is not supported yet.\nConvert it to MP4 first (for example on ezgif.com) and pick the MP4.");
         return;
     }
-    stop_video();
+    if with(|a| a.busy) {
+        return;
+    }
     if IMAGE_EXT.contains(&ext.as_str()) {
         // Still image: just set the normal Windows wallpaper (zero CPU/GPU cost).
+        with(|a| {
+            a.wanted = false;
+            a.current = Some(path.clone());
+        });
+        stop_video();
+        // Nothing left to play, so let go of the graphics device too.
+        let gpu = with(|a| a.gpu.take());
+        drop(gpu);
         let mut w = wide(&path.to_string_lossy());
         let _ = SystemParametersInfoW(SPI_SETDESKWALLPAPER, 0, Some(w.as_mut_ptr() as _), SPIF_UPDATEINIFILE | SPIF_SENDCHANGE);
-        with(|a| a.current = Some(path));
         save_cfg();
         return;
     }
-    let video = create_video_window();
-    with(|a| {
-        a.video = video;
-        a.error_shown = false;
-    });
-    if !attach(video) {
-        msg(ctrl, "Could not find the desktop window.");
-        return;
-    }
-    let made = make_engine(video, ctrl, true).or_else(|_| make_engine(video, ctrl, false));
-    let (engine, mgr) = match made {
-        Ok(x) => x,
-        Err(e) => {
-            msg(ctrl, &format!("Could not start the video player.\n{e}"));
-            return;
-        }
-    };
-    let url = BSTR::from(path.to_string_lossy().as_ref());
-    let _ = engine.SetLoop(true);
-    let _ = engine.SetMuted(true);
-    let _ = engine.SetSource(&url);
-    with(|a| {
-        a.engine = Some(engine);
-        a._dxgi = mgr;
-        a.current = Some(path);
+    let (engine, video) = with(|a| {
+        a.wanted = true;
+        a.retried = false;
+        a.current = Some(path.clone());
+        (a.engine.clone(), a.video)
     });
     save_cfg();
-    layout();
-    apply_pause();
+    // The player is still fine: hand it the new file instead of building everything again.
+    if let Some(e) = engine {
+        if IsWindow(video).as_bool() && e.SetSource(&BSTR::from(path.to_string_lossy().as_ref())).is_ok() {
+            apply_pause();
+            return;
+        }
+    }
+    rebuild();
+}
+
+/// Throw the player away and build it again for the current video.
+/// If the desktop is not there yet (Explorer is starting), `check_desktop` tries again later.
+unsafe fn rebuild() {
+    let Some(path) = with(|a| if a.busy || !a.wanted { None } else { a.current.clone() }) else { return };
+    with(|a| {
+        a.busy = true;
+        a.built_at = GetTickCount64();
+    });
+    let res = build(&path);
+    with(|a| a.busy = false);
+    match res {
+        Ok(()) => {
+            layout();
+            apply_pause();
+        }
+        Err(e) => {
+            with(|a| a.wanted = false);
+            stop_video();
+            msg(with(|a| a.ctrl), &format!("Could not start the video player.\n{e}"));
+        }
+    }
+}
+
+unsafe fn build(path: &Path) -> Result<()> {
+    stop_video();
+    let ctrl = with(|a| a.ctrl);
+    let video = create_video_window();
+    if video.is_invalid() {
+        return Err(Error::from_win32());
+    }
+    if !attach(video) {
+        let _ = DestroyWindow(video);
+        return Ok(());
+    }
+    with(|a| a.video = video);
+    let gpu = gpu();
+    let mut made = make_engine(video, ctrl, gpu.as_ref());
+    if made.is_err() && gpu.is_some() {
+        made = make_engine(video, ctrl, None);
+    }
+    let engine = made?;
+    let _ = engine.SetLoop(true);
+    let _ = engine.SetMuted(true);
+    let _ = engine.SetSource(&BSTR::from(path.to_string_lossy().as_ref()));
+    with(|a| a.engine = Some(engine));
+    Ok(())
+}
+
+/// Explorer throws its desktop windows away or reorders them when the wallpaper or the
+/// virtual desktop changes, and when it restarts. Put the video back where it belongs.
+unsafe fn check_desktop() {
+    let (wanted, busy, video, engine, built_at) = with(|a| (a.wanted, a.busy, a.video, a.engine.is_some(), a.built_at));
+    if busy || !wanted {
+        return;
+    }
+    if !engine || !IsWindow(video).as_bool() {
+        // Our window died with Explorer's. Stop the orphaned player at once, it would keep using memory.
+        if engine {
+            stop_video();
+        }
+        if GetTickCount64().saturating_sub(built_at) >= REBUILD_GAP {
+            rebuild();
+        }
+        return;
+    }
+    let Some(desk) = find_desktop(false) else { return };
+    if GetParent(video).unwrap_or_default() != desk.parent {
+        with(|a| a.busy = true);
+        attach(video);
+        with(|a| a.busy = false);
+        layout();
+    } else if let Some((defview, _)) = desk.raised {
+        if GetWindow(video, GW_HWNDPREV).unwrap_or_default() != defview {
+            restack(video, &desk);
+        }
+    }
+}
+
+unsafe fn on_media_error(ctrl: HWND, code: u32) {
+    let (retried, built_at) = with(|a| (std::mem::replace(&mut a.retried, true), a.built_at));
+    // Once more with a fresh player: the graphics driver may have restarted, or the PC slept.
+    if !retried || GetTickCount64().saturating_sub(built_at) > 60_000 {
+        rebuild();
+        return;
+    }
+    with(|a| a.wanted = false);
+    stop_video();
+    msg(ctrl, &format!("Windows could not play this video (code 0x{code:08X}).\nTry an H.264 MP4 file."));
 }
 
 unsafe fn apply_pause() {
@@ -357,32 +511,50 @@ unsafe fn apply_pause() {
     }
 }
 
-unsafe fn check_fullscreen() {
-    let fg = GetForegroundWindow();
-    let mut fs = false;
-    if !fg.is_invalid() {
-        let cls = class_name(fg);
-        let ignored = ["Progman", "WorkerW", "Shell_TrayWnd", "Shell_SecondaryTrayWnd", "LiteWallCtrl"];
-        if !ignored.contains(&cls.as_str()) {
-            let mut r = RECT::default();
-            if GetWindowRect(fg, &mut r).is_ok() {
-                let mon = MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST);
-                let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
-                if GetMonitorInfoW(mon, &mut mi).as_bool() {
-                    let m = mi.rcMonitor;
-                    fs = r.left <= m.left && r.top <= m.top && r.right >= m.right && r.bottom >= m.bottom;
-                }
-            }
-        }
+/// Windows that cover the screen but are not a game or a video: the desktop, the taskbar
+/// and what Windows shows while you switch desktops.
+const NOT_FULLSCREEN: &[&str] = &[
+    "Progman", "WorkerW", "Shell_TrayWnd", "Shell_SecondaryTrayWnd", "LiteWallCtrl",
+    "XamlExplorerHostIslandWindow", "MultitaskingViewFrame", "ForegroundStaging", "TaskSwitcherWnd",
+];
+
+/// True for windows that are "open" but not on the desktop you are looking at.
+unsafe fn cloaked(h: HWND) -> bool {
+    let mut v = 0u32;
+    DwmGetWindowAttribute(h, DWMWA_CLOAKED, &mut v as *mut u32 as _, 4).is_ok() && v != 0
+}
+
+unsafe fn is_fullscreen(fg: HWND) -> bool {
+    if fg.is_invalid() || NOT_FULLSCREEN.contains(&class_name(fg).as_str()) || cloaked(fg) {
+        return false;
     }
-    let changed = with(|a| {
-        let c = a.auto_paused != fs;
-        a.auto_paused = fs;
-        c
-    });
-    if changed {
+    let mut r = RECT::default();
+    if GetWindowRect(fg, &mut r).is_err() {
+        return false;
+    }
+    let mon = MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST);
+    let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+    if !GetMonitorInfoW(mon, &mut mi).as_bool() {
+        return false;
+    }
+    let m = mi.rcMonitor;
+    r.left <= m.left && r.top <= m.top && r.right >= m.right && r.bottom >= m.bottom
+}
+
+unsafe fn check_fullscreen() {
+    let fs = is_fullscreen(GetForegroundWindow());
+    if with(|a| std::mem::replace(&mut a.auto_paused, fs)) != fs {
         apply_pause();
     }
+}
+
+/// Another window came to the front, which also happens on every desktop switch.
+unsafe extern "system" fn on_foreground(_: HWINEVENTHOOK, _: u32, _: HWND, _: i32, _: i32, _: u32, _: u32) {
+    post(WM_CHECK);
+}
+
+unsafe fn post(m: u32) {
+    let _ = PostMessageW(with(|a| a.ctrl), m, WPARAM(0), LPARAM(0));
 }
 
 // ---------- startup (registry) ----------
@@ -409,7 +581,7 @@ unsafe fn set_startup(on: bool) {
 // ---------- UI ----------
 unsafe fn msg(owner: HWND, text: &str) {
     let t = wide(text);
-    MessageBoxW(owner, PCWSTR(t.as_ptr()), w!("LiteWall"), MB_OK | MB_ICONINFORMATION);
+    MessageBoxW(owner, PCWSTR(t.as_ptr()), w!("LiteWall"), MB_OK | MB_ICONINFORMATION | MB_SETFOREGROUND);
 }
 
 unsafe fn app_icon() -> HICON {
@@ -422,18 +594,21 @@ unsafe fn app_icon() -> HICON {
 }
 
 unsafe fn tray(ctrl: HWND, add: bool) {
+    let icon = app_icon();
     let mut nid = NOTIFYICONDATAW {
         cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
         hWnd: ctrl,
         uID: 1,
         uFlags: NIF_ICON | NIF_MESSAGE | NIF_TIP,
         uCallbackMessage: WM_TRAY,
-        hIcon: app_icon(),
+        hIcon: icon,
         ..Default::default()
     };
     let tip = wide("LiteWall");
     nid.szTip[..tip.len()].copy_from_slice(&tip);
     let _ = Shell_NotifyIconW(if add { NIM_ADD } else { NIM_DELETE }, &nid);
+    // The tray keeps its own copy.
+    let _ = DestroyIcon(icon);
 }
 
 fn scan_files() -> Vec<PathBuf> {
@@ -452,10 +627,20 @@ fn scan_files() -> Vec<PathBuf> {
 }
 
 unsafe fn show_menu(ctrl: HWND) {
+    // A double click, or a click while a dialog is open, must not open a second menu.
+    if with(|a| std::mem::replace(&mut a.menu_open, true)) {
+        return;
+    }
+    let cmd = run_menu(ctrl).unwrap_or(0);
+    handle_cmd(ctrl, cmd);
+    with(|a| a.menu_open = false);
+}
+
+unsafe fn run_menu(ctrl: HWND) -> Result<usize> {
     let files = scan_files();
     let (paused, compat, current) = with(|a| (a.user_paused, a.compat, a.current.clone()));
-    let menu = CreatePopupMenu().unwrap();
-    let sub = CreatePopupMenu().unwrap();
+    let menu = CreatePopupMenu()?;
+    let sub = CreatePopupMenu()?;
     if files.is_empty() {
         let t = wide("(empty - drop videos in the wallpapers folder)");
         let _ = AppendMenuW(sub, MF_STRING | MF_GRAYED, 0, PCWSTR(t.as_ptr()));
@@ -483,7 +668,7 @@ unsafe fn show_menu(ctrl: HWND) {
     let cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, 0, ctrl, None);
     let _ = PostMessageW(ctrl, WM_NULL, WPARAM(0), LPARAM(0));
     let _ = DestroyMenu(menu);
-    handle_cmd(ctrl, cmd.0 as usize);
+    Ok(cmd.0 as usize)
 }
 
 unsafe fn pick_file(ctrl: HWND) -> Option<PathBuf> {
@@ -528,9 +713,7 @@ unsafe fn handle_cmd(ctrl: HWND, cmd: usize) {
         ID_COMPAT => {
             with(|a| a.compat = !a.compat);
             save_cfg();
-            if let Some(p) = with(|a| a.current.clone()) {
-                play(p);
-            }
+            rebuild();
         }
         ID_QUIT => {
             let _ = DestroyWindow(ctrl);
@@ -550,30 +733,38 @@ unsafe extern "system" fn ctrl_proc(hwnd: HWND, m: u32, wp: WPARAM, lp: LPARAM) 
         WM_TRAY => {
             let ev = lp.0 as u32;
             if ev == WM_RBUTTONUP || ev == WM_LBUTTONUP {
-                show_menu(hwnd);
+                // Answer the taskbar first and open the menu after that.
+                post(WM_SHOWMENU);
             }
             LRESULT(0)
         }
+        WM_SHOWMENU => {
+            show_menu(hwnd);
+            LRESULT(0)
+        }
+        WM_CHECK => {
+            check_desktop();
+            check_fullscreen();
+            LRESULT(0)
+        }
         WM_MFEVENT => {
-            let ev = wp.0 as i32;
+            if (wp.0 >> 32) as u32 != with(|a| a.gen) {
+                return LRESULT(0); // from a player that is already gone
+            }
+            let ev = wp.0 as u32 as i32;
             if ev == MF_MEDIA_ENGINE_EVENT_LOADEDMETADATA.0 || ev == MF_MEDIA_ENGINE_EVENT_FORMATCHANGE.0 {
                 layout();
                 apply_pause();
             } else if ev == MF_MEDIA_ENGINE_EVENT_CANPLAY.0 {
                 apply_pause();
             } else if ev == MF_MEDIA_ENGINE_EVENT_ERROR.0 {
-                let first = with(|a| !std::mem::replace(&mut a.error_shown, true));
-                if first {
-                    msg(hwnd, &format!(
-                        "Windows could not play this video (code 0x{:08X}).\nTry an H.264 MP4 file.",
-                        lp.0 as u32
-                    ));
-                }
+                on_media_error(hwnd, lp.0 as u32);
             }
             LRESULT(0)
         }
         WM_TIMER => {
             if wp.0 == TIMER_FS {
+                check_desktop();
                 check_fullscreen();
             }
             LRESULT(0)
@@ -582,7 +773,13 @@ unsafe extern "system" fn ctrl_proc(hwnd: HWND, m: u32, wp: WPARAM, lp: LPARAM) 
             layout();
             LRESULT(0)
         }
+        WM_SETTINGCHANGE => {
+            // For example a new Windows wallpaper. Explorer is not finished yet, the timer looks again.
+            post(WM_CHECK);
+            DefWindowProcW(hwnd, m, wp, lp)
+        }
         WM_DESTROY => {
+            with(|a| a.wanted = false);
             tray(hwnd, false);
             stop_video();
             refresh_wallpaper();
@@ -590,13 +787,10 @@ unsafe extern "system" fn ctrl_proc(hwnd: HWND, m: u32, wp: WPARAM, lp: LPARAM) 
             LRESULT(0)
         }
         _ if taskbar != 0 && m == taskbar => {
-            // Explorer restarted: our wallpaper window died with it. Rebuild.
+            // A taskbar started: Explorer's, or another one like Smooth. Only the icon is new for
+            // sure; the player stays unless its window is really gone.
             tray(hwnd, true);
-            if let Some(p) = with(|a| a.current.clone()) {
-                if !IMAGE_EXT.contains(&ext_of(&p).as_str()) {
-                    play(p);
-                }
-            }
+            post(WM_CHECK);
             LRESULT(0)
         }
         _ => DefWindowProcW(hwnd, m, wp, lp),
@@ -604,6 +798,9 @@ unsafe extern "system" fn ctrl_proc(hwnd: HWND, m: u32, wp: WPARAM, lp: LPARAM) 
 }
 
 unsafe extern "system" fn video_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    if m == WM_DESTROY {
+        post(WM_CHECK);
+    }
     DefWindowProcW(h, m, wp, lp)
 }
 
@@ -612,6 +809,11 @@ fn main() {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         let mutex = CreateMutexW(None, true, w!("LiteWall.SingleInstance"));
         if GetLastError() == ERROR_ALREADY_EXISTS {
+            // Already running: open its menu instead of doing nothing.
+            if let Ok(h) = FindWindowW(w!("LiteWallCtrl"), None) {
+                let _ = AllowSetForegroundWindow(ASFW_ANY);
+                let _ = PostMessageW(h, WM_SHOWMENU, WPARAM(0), LPARAM(0));
+            }
             return;
         }
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
@@ -638,7 +840,7 @@ fn main() {
         RegisterClassW(&video_class);
 
         let ctrl = CreateWindowExW(
-            WINDOW_EX_STYLE(0), w!("LiteWallCtrl"), w!("LiteWall"), WS_OVERLAPPED,
+            WS_EX_TOOLWINDOW, w!("LiteWallCtrl"), w!("LiteWall"), WS_OVERLAPPED,
             0, 0, 0, 0, None, None, hinst, None,
         )
         .unwrap();
@@ -648,7 +850,8 @@ fn main() {
             a.taskbar_msg = tb;
         });
         tray(ctrl, true);
-        SetTimer(ctrl, TIMER_FS, 1500, None);
+        SetTimer(ctrl, TIMER_FS, 1000, None);
+        let hook = SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, None, Some(on_foreground), 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
 
         let last = with(|a| a.current.clone());
         match last {
@@ -665,6 +868,9 @@ fn main() {
             let _ = TranslateMessage(&m);
             DispatchMessageW(&m);
         }
+        let _ = UnhookWinEvent(hook);
+        let gpu = with(|a| a.gpu.take());
+        drop(gpu);
         MFShutdown().ok();
         CoUninitialize();
         if let Ok(h) = mutex {
